@@ -772,6 +772,9 @@ async function init() {
     spawnDrops(b.x, b.y);
     poppedCount++;
     if (counterEl) counterEl.textContent = String(poppedCount).padStart(4, '0');
+    if (inGesture && /Android/i.test(navigator.userAgent) && navigator.vibrate) {
+      try { navigator.vibrate(15); } catch (e) {}
+    }
   }
   canvas.addEventListener('pointerdown', (e) => {
     unlockAudioSync();
