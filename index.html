@@ -179,7 +179,9 @@ async function init() {
     ctx.fillStyle = '#8a7a66';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'alphabetic';
-    const desc = 'Красивые реалистичные пузырьки с прозрачностью и освещением. Живут своей жизнью, взаимодействуют друг с другом и реагируют на движение курсора. Их можно лопать с классными звуками. Чем меньше пузырь, тем тоньше звук.';
+    // неразрывные пробелы после коротких предлогов и союзов по правилам типографики
+    const nb = (s) => s.replace(/(^|[\s\u00A0])(в|и|к|с|о|у|а|на|не|по|за|из|до) /gi, '$1$2\u00A0');
+    const desc = nb('Красивые реалистичные пузырьки с прозрачностью и освещением. Живут своей жизнью, взаимодействуют друг с другом и реагируют на движение курсора. Их можно лопать с классными звуками. Чем меньше пузырь, тем тоньше звук.');
     const maxW = Math.min(w * textCfg.widthFrac, w - textCfg.x - 20);
     const lh = textCfg.fontSize * textCfg.lineHeight;
     // ширина строки с учётом межбуквенного интервала: по буквам
@@ -287,7 +289,9 @@ async function init() {
   envTex.magFilter = THREE.LinearFilter;
 
   // ---- Пузыри ----
-  const COUNT = 8;
+  // Максимальный пул пузырей; фактическое количество на экране зависит от размера окна
+  const MAX_COUNT = 20;
+  const targetCount = () => Math.max(8, Math.min(16, Math.round(8 * W() / 1440)));
   const bodies = [];
 
   function spawnBody(b, anywhere, half) {
@@ -325,7 +329,7 @@ async function init() {
 
   function initPhysics() {
     bodies.length = 0;
-    for (let i = 0; i < COUNT; i++) {
+    for (let i = 0; i < MAX_COUNT; i++) {
       const b = {};
       spawnBody(b, false);
       b.bornAt = Infinity;          // все ждут в очереди — выпускает планировщик
@@ -342,13 +346,13 @@ async function init() {
   geo.attributes.position = base.attributes.position;
   geo.attributes.uv = base.attributes.uv;
 
-  const aPos = new Float32Array(COUNT * 4);
+  const aPos = new Float32Array(MAX_COUNT * 4);
   geo.setAttribute('aPos', new THREE.InstancedBufferAttribute(aPos, 4));
-  const aPop = new Float32Array(COUNT);
+  const aPop = new Float32Array(MAX_COUNT);
   geo.setAttribute('aPop', new THREE.InstancedBufferAttribute(aPop, 1));
-  const aSquash = new Float32Array(COUNT);
+  const aSquash = new Float32Array(MAX_COUNT);
   geo.setAttribute('aSquash', new THREE.InstancedBufferAttribute(aSquash, 1));
-  const aDeform = new Float32Array(COUNT);
+  const aDeform = new Float32Array(MAX_COUNT);
   geo.setAttribute('aDeform', new THREE.InstancedBufferAttribute(aDeform, 1));
 
   const bubbleMat = new THREE.ShaderMaterial({
@@ -648,24 +652,42 @@ async function init() {
   await loadSounds();
   if (window.__pl) window.__pl.target = 0.95;
 
+  // Разблокировка аудио как можно раньше (capture-фаза — раньше обработчика лопания),
+  // чтобы первый звук лопания не задерживался на включении AudioContext.
+  let resumePromise = null;
+  function ensureAudioRunning() {
+    if (!audioCtx || audioCtx.state === 'running') return Promise.resolve();
+    if (!resumePromise) {
+      resumePromise = audioCtx.resume().catch(() => {}).finally(() => { resumePromise = null; });
+    }
+    return resumePromise;
+  }
+  ['pointerdown', 'touchstart', 'mousedown', 'keydown'].forEach((ev) => {
+    window.addEventListener(ev, ensureAudioRunning, { capture: true });
+  });
+
   // чем больше шар, тем ниже тон; плюс случайное отклонение ±1 полутон
   const refR = () => 0.175 * Math.min(W(), H());
   function playPop(r) {
-    try {
-      if (audioCtx.state === 'suspended') audioCtx.resume();
-      if (!popBuffer) return;
-      const sizePitch = Math.min(1.8, Math.max(0.6, refR() / r));
-      const randSemitone = (Math.random() * 2 - 1) / 12;   // ±1 полутон
-      const src = audioCtx.createBufferSource();
-      const g = audioCtx.createGain();
-      g.gain.value = 0.9;
-      src.buffer = popBuffer;
-      src.playbackRate.value = sizePitch * Math.pow(2, randSemitone);
-      src.connect(g).connect(audioCtx.destination);
-      src.start(audioCtx.currentTime);
-    } catch (err) {
-      console.warn('Звук недоступен:', err);
-    }
+    if (!popBuffer || !audioCtx) return;
+    const sizePitch = Math.min(1.8, Math.max(0.6, refR() / r));
+    const randSemitone = (Math.random() * 2 - 1) / 12;   // ±1 полутон
+    const rate = sizePitch * Math.pow(2, randSemitone);
+    const start = () => {
+      try {
+        const src = audioCtx.createBufferSource();
+        const g = audioCtx.createGain();
+        g.gain.value = 0.9;
+        src.buffer = popBuffer;
+        src.playbackRate.value = rate;
+        src.connect(g).connect(audioCtx.destination);
+        src.start(audioCtx.currentTime + 0.002);
+      } catch (err) {
+        console.warn('Звук недоступен:', err);
+      }
+    };
+    if (audioCtx.state === 'running') start();
+    else ensureAudioRunning().then(start);
   }
 
   // ---- Лопание по клику ----
@@ -718,7 +740,7 @@ async function init() {
         if (b.y + b.r > 0 && b.y - b.r < h + 40) onScreen++;
         if (b.y < 220) nearBottom++;
       }
-      if (onScreen < COUNT && nearBottom < 2) {
+      if (onScreen < targetCount() && nearBottom < 2) {
         // следующий пузырь вылетает на другой половине экрана, чем предыдущий
         const half = 1 - lastSpawnHalf;
         spawnBody(firstWaiting, false, half);
