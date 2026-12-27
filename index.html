@@ -46,14 +46,14 @@
   #popCounter {
     position: fixed;
     top: 24px;
-    right: 28px;
+    right: 42px;
     z-index: 4;
     pointer-events: none;
     font-family: "Sofia Sans Extra Condensed", -apple-system, sans-serif;
-    font-weight: 700;
+    font-weight: 500;
     font-size: clamp(26px, 2.4vw, 36px);
     line-height: 1;
-    letter-spacing: 0.05em;
+    letter-spacing: 0;
     font-variant-numeric: tabular-nums;
     color: #8a7a66;
     user-select: none;
@@ -66,7 +66,7 @@
   <canvas id="bubbles"></canvas>
   <div id="popCounter" aria-live="off">0000</div>
   <script>
-    // Прелоадер: заливается вся надпись слева направо на отдельном слое. На фоне
+    // Прелоадер: надпись заливается вдоль слова на отдельном слое. На фоне
     // незалитые буквы уже нарисованы полупрозрачными, слой рисует залитую часть чистым INK.
     window.__pl = { target: 0, shown: 0, done: false, finished: false };
     (function () {
@@ -286,18 +286,24 @@ async function init() {
     }
   }
 
-  // слой прелоадера заливает надпись слева направо тем же цветом INK поверх полупрозрачных букв;
-  // граница — ровная вертикальная линия по целому пикселю, без размытия
+  // слой прелоадера заливает надпись вдоль слова тем же цветом INK поверх полупрозрачных букв:
+  // альбомный — слева направо, вертикальный (слово читается снизу вверх) — от «А» снизу к «С» наверху.
+  // Граница — чёткая линия по целому пикселю, без размытия
   window.__drawTitleProgress = (octx, p, dpr) => {
     const w = W(), h = H();
     octx.save();
     octx.setTransform(dpr, 0, 0, dpr, 0, 0);
     octx.clearRect(0, 0, w, h);
     if (titleBox && p > 0.002) {
-      const xEdge = Math.round(titleBox.x + titleBox.w * p);
       octx.save();
       octx.beginPath();
-      octx.rect(0, 0, xEdge, h);
+      if (h > w) {
+        const yEdge = Math.round(titleBox.y + titleBox.h * (1 - p));
+        octx.rect(0, yEdge, w, h - yEdge);
+      } else {
+        const xEdge = Math.round(titleBox.x + titleBox.w * p);
+        octx.rect(0, 0, xEdge, h);
+      }
       octx.clip();
       drawWord(octx, w, h, 1);
       octx.restore();
@@ -688,25 +694,35 @@ async function init() {
   layout();
 
   // ---- Звук лопания: высота зависит от размера шара ±1 полутон ----
+  // AudioContext заранее НЕ создаём: созданный до жеста стартует в suspended и просыпается
+  // 130–470 мс после первого клика (слышимая задержка). Раскодируем файл заранее через
+  // OfflineAudioContext, а живой AudioContext создаём прямо внутри первого клика/касания —
+  // на десктопе он сразу рождается в состоянии 'running'.
   let audioCtx = null;
   let popBuffer = null;
   let silentBuf = null;
   async function loadSounds() {
-    audioCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
-    silentBuf = audioCtx.createBuffer(1, 1, audioCtx.sampleRate);
     const res = await fetch('sounds/pop_0.wav');
-    popBuffer = await audioCtx.decodeAudioData(await res.arrayBuffer());
+    const bytes = await res.arrayBuffer();
+    const OffCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    const offCtx = new OffCtx(2, 44100, 44100);
+    popBuffer = await offCtx.decodeAudioData(bytes);
   }
   await loadSounds();
 
-  // iOS (WebKit в Safari и Chrome): движок звука разблокируется только синхронно
-  // внутри жеста пользователя — resume() + запуск пустого буфера прямо в обработчике
-  // касания. audioSession 'playback' позволяет звуку играть и в беззвучном режиме.
+  // Синхронное создание/разблокировка звука внутри жеста. На iOS дополнительно помогают
+  // resume() + пустой 1-семпловый буфер прямо в обработчике касания. audioSession 'playback'
+  // позволяет играть и в беззвучном режиме на iOS 17+.
   function unlockAudioSync() {
-    if (!audioCtx || audioCtx.state === 'running') return;
     if (navigator.audioSession) {
       try { navigator.audioSession.type = 'playback'; } catch (e) {}
     }
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      audioCtx = new AC({ latencyHint: 'interactive' });
+      silentBuf = audioCtx.createBuffer(1, 1, audioCtx.sampleRate);
+    }
+    if (audioCtx.state === 'running') return;
     try { audioCtx.resume(); } catch (e) {}
     if (silentBuf) {
       try {
@@ -722,37 +738,26 @@ async function init() {
   });
 
   // чем больше шар, тем ниже тон; плюс случайное отклонение ±1 полутон.
-  // При клике start() идёт синхронно внутри жеста (нужно для iOS). При лопании от растирания
-  // (без нажатия) звук сразу играет, если звуковой движок уже запущен.
   const refR = () => 0.175 * Math.min(W(), H());
   function playPop(r, inGesture) {
-    if (!popBuffer || !audioCtx) return;
+    if (!popBuffer) return;
+    if (inGesture) unlockAudioSync();
+    // при лопании от растирания (без нажатия) играем только на уже запущенном движке,
+    // чтобы буферы не копились в отложенной очереди
+    if (!audioCtx || (!inGesture && audioCtx.state !== 'running')) return;
     const sizePitch = Math.min(1.8, Math.max(0.6, refR() / r));
     const randSemitone = (Math.random() * 2 - 1) / 12;   // ±1 полутон
     const rate = sizePitch * Math.pow(2, randSemitone);
-    const start = () => {
-      try {
-        const src = audioCtx.createBufferSource();
-        const g = audioCtx.createGain();
-        g.gain.value = 0.9;
-        src.buffer = popBuffer;
-        src.playbackRate.value = rate;
-        src.connect(g).connect(audioCtx.destination);
-        src.start(audioCtx.currentTime + 0.005);
-      } catch (err) {
-        console.warn('Звук недоступен:', err);
-      }
-    };
-    if (audioCtx.state === 'running') {
-      start();
-      return;
-    }
-    if (inGesture) {
-      unlockAudioSync();
-      start();
-    } else {
-      // без жеста буфер не ставим в отложенную очередь, чтобы не выстрелил пачкой позже
-      audioCtx.resume().then(() => { if (audioCtx.state === 'running') start(); }).catch(() => {});
+    try {
+      const src = audioCtx.createBufferSource();
+      const g = audioCtx.createGain();
+      g.gain.value = 0.9;
+      src.buffer = popBuffer;
+      src.playbackRate.value = rate;
+      src.connect(g).connect(audioCtx.destination);
+      src.start(audioCtx.currentTime + 0.005);
+    } catch (err) {
+      console.warn('Звук недоступен:', err);
     }
   }
 
