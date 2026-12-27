@@ -41,12 +41,30 @@
     z-index: 1;
     pointer-events: auto;
     cursor: pointer;
+    touch-action: none;
+  }
+  #popCounter {
+    position: fixed;
+    top: 24px;
+    right: 28px;
+    z-index: 4;
+    pointer-events: none;
+    font-family: "Sofia Sans Extra Condensed", -apple-system, sans-serif;
+    font-weight: 700;
+    font-size: clamp(26px, 2.4vw, 36px);
+    line-height: 1;
+    letter-spacing: 0.05em;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink);
+    user-select: none;
+    -webkit-user-select: none;
   }
 </style>
 </head>
 <body>
 <canvas id="fallbackBg"></canvas>
   <canvas id="bubbles"></canvas>
+  <div id="popCounter" aria-live="off">0000</div>
   <script>
     // Прелоадер на полоске — на отдельном слое поверх 3D: идёт, пока сцена уже живёт
     // и пузыри всплывают снизу. Фон полосы — прозрачность 0.2, заполнение — из параметров.
@@ -656,11 +674,13 @@ async function init() {
 
   layout();
 
-  // ---- Звук лопания: семь вариантов высоты (от −3 до +3 полутонов) ----
+  // ---- Звук лопания: высота зависит от размера шара ±1 полутон ----
   let audioCtx = null;
   let popBuffer = null;
+  let silentBuf = null;
   async function loadSounds() {
-    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+    silentBuf = audioCtx.createBuffer(1, 1, audioCtx.sampleRate);
     const res = await fetch('sounds/pop_0.wav');
     popBuffer = await audioCtx.decodeAudioData(await res.arrayBuffer());
   }
@@ -668,46 +688,56 @@ async function init() {
   await loadSounds();
   if (window.__pl) window.__pl.target = 0.95;
 
-  // Разблокировка аудио как можно раньше (capture-фаза — раньше обработчика лопания),
-  // чтобы первый звук лопания не задерживался на включении AudioContext.
-  let resumePromise = null;
-  function ensureAudioRunning() {
-    if (!audioCtx || audioCtx.state === 'running') return Promise.resolve();
-    if (!resumePromise) {
-      resumePromise = audioCtx.resume().catch(() => {}).finally(() => { resumePromise = null; });
+  // iOS (WebKit в Safari и Chrome): движок звука разблокируется только синхронно
+  // внутри жеста пользователя — resume() + запуск пустого буфера прямо в обработчике
+  // касания. audioSession 'playback' позволяет звуку играть и в беззвучном режиме.
+  function unlockAudioSync() {
+    if (!audioCtx || audioCtx.state === 'running') return;
+    if (navigator.audioSession) {
+      try { navigator.audioSession.type = 'playback'; } catch (e) {}
     }
-    return resumePromise;
+    try { audioCtx.resume(); } catch (e) {}
+    if (silentBuf) {
+      try {
+        const s = audioCtx.createBufferSource();
+        s.buffer = silentBuf;
+        s.connect(audioCtx.destination);
+        s.start(0);
+      } catch (e) {}
+    }
   }
-  ['pointerdown', 'touchstart', 'mousedown', 'keydown'].forEach((ev) => {
-    window.addEventListener(ev, ensureAudioRunning, { capture: true });
+  ['pointerdown', 'touchstart', 'touchend', 'mousedown', 'click', 'keydown'].forEach((ev) => {
+    window.addEventListener(ev, unlockAudioSync, { capture: true, passive: true });
   });
 
-  // чем больше шар, тем ниже тон; плюс случайное отклонение ±1 полутон
+  // чем больше шар, тем ниже тон; плюс случайное отклонение ±1 полутон.
+  // start() вызывается СИНХРОННО внутри жеста даже если контекст ещё просыпается:
+  // iOS проиграет буфер сразу, как только откроет звуковой поток.
   const refR = () => 0.175 * Math.min(W(), H());
   function playPop(r) {
     if (!popBuffer || !audioCtx) return;
+    unlockAudioSync();
     const sizePitch = Math.min(1.8, Math.max(0.6, refR() / r));
     const randSemitone = (Math.random() * 2 - 1) / 12;   // ±1 полутон
     const rate = sizePitch * Math.pow(2, randSemitone);
-    const start = () => {
-      try {
-        const src = audioCtx.createBufferSource();
-        const g = audioCtx.createGain();
-        g.gain.value = 0.9;
-        src.buffer = popBuffer;
-        src.playbackRate.value = rate;
-        src.connect(g).connect(audioCtx.destination);
-        src.start(audioCtx.currentTime + 0.002);
-      } catch (err) {
-        console.warn('Звук недоступен:', err);
-      }
-    };
-    if (audioCtx.state === 'running') start();
-    else ensureAudioRunning().then(start);
+    try {
+      const src = audioCtx.createBufferSource();
+      const g = audioCtx.createGain();
+      g.gain.value = 0.9;
+      src.buffer = popBuffer;
+      src.playbackRate.value = rate;
+      src.connect(g).connect(audioCtx.destination);
+      src.start(audioCtx.currentTime + 0.01);
+    } catch (err) {
+      console.warn('Звук недоступен:', err);
+    }
   }
 
   // ---- Лопание по клику ----
+  const counterEl = document.getElementById('popCounter');
+  let poppedCount = 0;
   canvas.addEventListener('pointerdown', (e) => {
+    unlockAudioSync();
     const mx = e.clientX, my = H() - e.clientY;
     for (const b of bodies) {
       if (b.popT >= 0) continue;
@@ -715,6 +745,8 @@ async function init() {
         b.popT = 0;
         playPop(b.r);
         spawnDrops(b.x, b.y);
+        poppedCount++;
+        if (counterEl) counterEl.textContent = String(poppedCount).padStart(4, '0');
         break;
       }
     }
