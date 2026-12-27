@@ -1,0 +1,889 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Антистресс</title>
+<style>
+  @font-face {
+    font-family: "Sofia Sans Extra Condensed";
+    src: url("fonts/SofiaSansExtraCondensed.ttf") format("truetype");
+    font-weight: 100 900;
+    font-style: normal;
+    font-display: block;
+  }
+  :root {
+    --paper: #f3ede2;
+    --ink: #2b2118;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    background: var(--paper);
+    color: var(--ink);
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  #fallbackBg {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 0;
+  }
+  #bubbles {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 1;
+    pointer-events: auto;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<canvas id="fallbackBg"></canvas>
+  <canvas id="bubbles"></canvas>
+  <script>
+    // Прелоадер на полоске — на отдельном слое поверх 3D: идёт, пока сцена уже живёт
+    // и пузыри всплывают снизу. Фон полосы — прозрачность 0.2, заполнение — из параметров.
+    window.__pl = { target: 0, shown: 0, done: false, finished: false };
+    (function () {
+      const pl = window.__pl;
+      const t0 = performance.now();
+      const c = document.createElement('canvas');
+      c.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;z-index:3;pointer-events:none;';
+      document.body.appendChild(c);
+      const ctx = c.getContext('2d');
+      function tick() {
+        const goal = pl.done ? 1 : pl.target;
+        pl.shown += (goal - pl.shown) * 0.12;
+        const r = window.__barRect;
+        if (r) {
+          const w = window.innerWidth, h = window.innerHeight;
+          if (c.width !== Math.round(w * r.dpr) || c.height !== Math.round(h * r.dpr)) {
+            c.width = Math.round(w * r.dpr); c.height = Math.round(h * r.dpr);
+          }
+          ctx.save();
+          ctx.setTransform(r.dpr, 0, 0, r.dpr, 0, 0);
+          ctx.fillStyle = '#f3ede2';
+          ctx.fillRect(r.x - 6, r.y - 6, r.w + 12, r.h + 12);
+          ctx.fillStyle = 'rgba(138, 122, 102, 0.2)';
+          ctx.fillRect(r.x, r.y, r.w, r.h);
+          ctx.fillStyle = 'rgba(138, 122, 102, ' + (window.__barAlpha || 0.5) + ')';
+          ctx.fillRect(r.x, r.y, r.w * pl.shown, r.h);
+          ctx.restore();
+        }
+        if (pl.done && pl.shown > 0.99 && performance.now() - t0 > 2400) {
+          pl.finished = true;
+          c.remove();
+          return;
+        }
+        requestAnimationFrame(tick);
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>
+
+<script type="importmap">
+  {
+    "imports": {
+      "three": "./vendor/three.module.js",
+      "three/addons/": "./vendor/"
+    }
+  }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+
+const PAPER = '#f3ede2';
+const INK = '#2b2118';
+
+const canvas = document.getElementById('bubbles');
+const fbCanvas = document.getElementById('fallbackBg');
+const fbCtx = fbCanvas ? fbCanvas.getContext('2d') : null;
+
+async function init() {
+  // шрифт лежит локально — грузится мгновенно; ждём его, чтобы надпись сразу рисовалась правильным шрифтом
+  await document.fonts.load('800 100px "Sofia Sans Extra Condensed"');
+  await document.fonts.ready;
+
+  const W = () => window.innerWidth;
+  const H = () => window.innerHeight;
+
+  const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
+  // буфер рендера ограничен 4096 (лимит WebGL-вьюпорта): иначе на широких
+  // ретина-экранах рендер молча пустой и проступает запасная DOM-надпись
+  const ratio = () => Math.min(window.devicePixelRatio, 2, 4096 / W(), 4096 / H());
+  renderer.setPixelRatio(ratio());
+
+  const camera = new THREE.OrthographicCamera(0, W(), H(), 0, -10, 10);
+  const scene = new THREE.Scene();
+
+  // ---- Фон с надписью ----
+  let bgCanvas = document.createElement('canvas');
+  let bgCtx = bgCanvas.getContext('2d');
+  let bgTexture = new THREE.CanvasTexture(bgCanvas);
+  bgTexture.colorSpace = THREE.SRGBColorSpace;
+  bgTexture.minFilter = THREE.LinearFilter;
+  let bgBound = false;
+
+  // ---- Настройки надписи: размер (доля ширины экрана) и межбуквенное (em) ----
+  const wordCfg = { size: 1.06, spacing: -0.05 };
+
+  // ---- Настройки мелкого текста под надписью ----
+  const textCfg = { fontSize: 16, spacing: -0.02, lineHeight: 1.4, x: 237, widthFrac: 0.34, gap: -5 };
+
+  // ---- Настройки полоски: по горизонтали привязана к букве «Е» ----
+  const barCfg = { thickness: 5, offsetY: -68, alpha: 0.5 };
+
+  function paintBg(ctx, w, h) {
+    ctx.fillStyle = PAPER;
+    ctx.fillRect(0, 0, w, h);
+
+    const letters = [...'АНТИСТРЕСС'];
+    ctx.font = '800 100px "Sofia Sans Extra Condensed"';
+    const widths = letters.map((ch) => ctx.measureText(ch).width);
+    const sp100 = wordCfg.spacing * 100;                     // пробел при 100px, em
+    const w100 = widths.reduce((a, b) => a + b, 0) + sp100 * (letters.length - 1);
+    const size = (wordCfg.size * w * 100) / w100;
+
+    ctx.font = `800 ${size}px "Sofia Sans Extra Condensed"`;
+    ctx.fillStyle = INK;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    const total = (w100 * size) / 100;
+    let x = (w - total) / 2;
+    const cy = h / 2, sp = (sp100 * size) / 100;
+    let eX = 0, eW = 0;
+    letters.forEach((ch, i) => {
+      const lw = (widths[i] * size) / 100;
+      const cxL = x + lw / 2;
+      ctx.fillText(ch, cxL, cy);
+      if (ch === 'Е' && !eW) {
+        // реальная ширина штрихов буквы, без боковых полей шрифта
+        const m = ctx.measureText(ch);
+        eX = cxL - m.actualBoundingBoxLeft;
+        eW = m.actualBoundingBoxLeft + m.actualBoundingBoxRight;
+      }
+      x += lw + sp;
+    });
+
+    // мелкое описание под надписью, стиль как у метки в углу
+    ctx.font = `${textCfg.fontSize}px -apple-system, "Segoe UI", Roboto, sans-serif`;
+    ctx.fillStyle = '#8a7a66';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    const desc = 'Красивые реалистичные пузырьки с прозрачностью и освещением. Живут своей жизнью, взаимодействуют друг с другом и реагируют на движение курсора. Их можно лопать с классными звуками. Чем меньше пузырь, тем тоньше звук.';
+    const maxW = Math.min(w * textCfg.widthFrac, w - textCfg.x - 20);
+    const lh = textCfg.fontSize * textCfg.lineHeight;
+    // ширина строки с учётом межбуквенного интервала: по буквам
+    const track = (t) => {
+      let sum = 0;
+      for (const ch of t) sum += ctx.measureText(ch).width;
+      return sum + textCfg.spacing * textCfg.fontSize * Math.max(t.length - 1, 0);
+    };
+    const drawLine = (text, ly) => {
+      let cx = textCfg.x;
+      for (const ch of text) {
+        ctx.fillText(ch, cx, ly);
+        cx += ctx.measureText(ch).width + textCfg.spacing * textCfg.fontSize;
+      }
+    };
+    const firstY = h / 2 + size * 0.44 + textCfg.gap;
+    let line = '', ly = firstY;
+    for (const wd of desc.split(' ')) {
+      const t = line ? line + ' ' + wd : wd;
+      if (track(t) > maxW && line) {
+        drawLine(line, ly);
+        line = wd; ly += lh;
+      } else {
+        line = t;
+      }
+    }
+    if (line) drawLine(line, ly);
+
+    // полоска ровно по ширине и позиции буквы «Е»
+    const barH = barCfg.thickness;
+    const barX0 = eX;
+    const barX1 = eX + eW;
+    if (eW > 0) {
+      ctx.fillStyle = 'rgba(138, 122, 102, ' + barCfg.alpha + ')';
+      const barY = ly - textCfg.fontSize * 0.35 - barH / 2 + barCfg.offsetY;
+      ctx.fillRect(barX0, barY, barX1 - barX0, barH);
+      if (ctx === fbCtx) {
+        window.__barRect = { x: barX0, y: barY, w: barX1 - barX0, h: barH, dpr: window.__bgDpr || 2 };
+        window.__barAlpha = barCfg.alpha;
+      }
+    }
+  }
+
+  function drawBackground() {
+    const w = W(), h = H();
+    const dpr = Math.min(window.devicePixelRatio, 2, Math.max(1, 4096 / w), Math.max(1, 4096 / h));
+    // Каждый раз — НОВЫЙ холст и НОВАЯ текстура (старая удаляется). Перезаливка той же
+    // текстуры с новым размером canvas даёт сдвиг строк и «шлейфы» букв.
+    const oldTexture = bgTexture;
+    bgCanvas = document.createElement('canvas');
+    bgCanvas.width = Math.round(w * dpr);
+    bgCanvas.height = Math.round(h * dpr);
+    bgCtx = bgCanvas.getContext('2d');
+    bgCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    paintBg(bgCtx, w, h);
+
+    bgTexture = new THREE.CanvasTexture(bgCanvas);
+    bgTexture.colorSpace = THREE.SRGBColorSpace;
+    bgTexture.minFilter = THREE.LinearFilter;
+    bgTexture.magFilter = THREE.LinearFilter;
+    bgTexture.generateMipmaps = false;
+    if (bgBound) {
+      bubbleMat.uniforms.uBg.value = bgTexture;
+      dropMat.uniforms.uBg.value = bgTexture;
+      bgMesh.material.map = bgTexture;
+      bgMesh.material.needsUpdate = true;
+    }
+    if (oldTexture) oldTexture.dispose();
+
+    // тот же самый кадр на видимом фоне: пока 3D грузится, показано ровно то же изображение
+    if (fbCanvas) {
+      window.__bgDpr = dpr;
+      fbCanvas.width = bgCanvas.width;
+      fbCanvas.height = bgCanvas.height;
+      fbCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      paintBg(fbCtx, w, h);
+    }
+  }
+
+  drawBackground();
+  if (window.__pl) window.__pl.target = 0.25;
+
+  const bgMesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(1, 1),
+    new THREE.MeshBasicMaterial({ map: bgTexture })
+  );
+  scene.add(bgMesh);
+
+  function layout() {
+    const w = W(), h = H();
+    camera.right = w;
+    camera.top = h;
+    camera.updateProjectionMatrix();
+    bgMesh.scale.set(w, h, 1);
+    bgMesh.position.set(w / 2, h / 2, 0);
+    renderer.setPixelRatio(ratio());
+    renderer.setSize(w, h, false);
+  }
+
+  // ---- HDRI: Blue Studio ----
+  const envTex = await new RGBELoader().loadAsync('hdri/blue_photo_studio.hdr?v=2');
+  if (window.__pl) window.__pl.target = 0.65;
+  envTex.wrapS = THREE.RepeatWrapping;
+  envTex.minFilter = THREE.LinearFilter;
+  envTex.magFilter = THREE.LinearFilter;
+
+  // ---- Пузыри ----
+  const COUNT = 8;
+  const bodies = [];
+
+  function spawnBody(b, anywhere, half) {
+    const minD = Math.min(W(), H());
+    b.r = 0.175 * minD * (0.90 + Math.random() * 0.475);  // мин +20%, макс +10%
+    // выбираем X из нескольких кандидатов: берём самую свободную точку,
+    // чтобы пузырь не появлялся вплотную к уже живым (иначе их резко разталкивает).
+    // half задаёт половину экрана: 0 — левая, 1 — правая.
+    let bestX = half === 1 ? W() / 2 : b.r, bestScore = -Infinity;
+    for (let k = 0; k < 24; k++) {
+      let lo = b.r, hi = W() - b.r;
+      if (half === 0) hi = Math.max(b.r, W() / 2 - b.r * 0.2);
+      if (half === 1) lo = Math.min(W() - b.r, W() / 2 + b.r * 0.2);
+      const x = lo + Math.random() * (hi - lo);
+      const y = anywhere ? b.r + Math.random() * (H() - 2 * b.r) : -b.r * 1.3;
+      let score = Infinity;
+      for (const o of bodies) {
+        if (o === b || o.popT >= 0) continue;
+        score = Math.min(score, Math.hypot(x - o.x, y - o.y) - o.r - b.r);
+      }
+      if (score > bestScore) { bestScore = score; bestX = x; if (anywhere) { b.x = x; b.y = y; } }
+    }
+    b.x = bestX;
+    if (!anywhere) b.y = -b.r * 1.3;
+    b.vx = 0;
+    b.rise = 65 + Math.random() * 65;                    // скорость всплытия
+    b.vy = b.rise;
+    b.phase = Math.random() * Math.PI * 2;
+    b.s = 0; b.sv = 0;                                   // пружина формы
+    b.ds = 0; b.dsv = 0;                                 // волна деформации от курсора
+    b.hitT = -10;                                      // время последнего удара (перезарядка)
+    b.bornAt = 0;                                      // момент выпуска на экран
+    b.popT = -1;                                         // -1 = не лопается
+  }
+
+  function initPhysics() {
+    bodies.length = 0;
+    for (let i = 0; i < COUNT; i++) {
+      const b = {};
+      spawnBody(b, false);
+      b.bornAt = Infinity;          // все ждут в очереди — выпускает планировщик
+      bodies.push(b);
+    }
+  }
+  initPhysics();
+  let nextReleaseAt = 0;            // планировщик: не чаще одного выпуска за паузу
+  let lastSpawnHalf = 1;            // половина последнего выпуска: 1 — право, 0 — лево (чередуем)
+
+  const base = new THREE.PlaneGeometry(1, 1);
+  const geo = new THREE.InstancedBufferGeometry();
+  geo.index = base.index;
+  geo.attributes.position = base.attributes.position;
+  geo.attributes.uv = base.attributes.uv;
+
+  const aPos = new Float32Array(COUNT * 4);
+  geo.setAttribute('aPos', new THREE.InstancedBufferAttribute(aPos, 4));
+  const aPop = new Float32Array(COUNT);
+  geo.setAttribute('aPop', new THREE.InstancedBufferAttribute(aPop, 1));
+  const aSquash = new Float32Array(COUNT);
+  geo.setAttribute('aSquash', new THREE.InstancedBufferAttribute(aSquash, 1));
+  const aDeform = new Float32Array(COUNT);
+  geo.setAttribute('aDeform', new THREE.InstancedBufferAttribute(aDeform, 1));
+
+  const bubbleMat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    uniforms: {
+      uEnv: { value: envTex },
+      uBg: { value: bgTexture },
+      uRes: { value: new THREE.Vector2(W(), H()) },
+      uTime: { value: 0 },
+      uWob: { value: 1.0 },
+      uRefrGain: { value: 1.35 },
+      uRefrCurve: { value: 2.8 },
+      uD: { value: 0.96 },
+      uBase: { value: 0.03 },
+      uFresAmt: { value: 0.47 },
+      uFresPow: { value: 1.0 },
+      uFresSharp: { value: 0.22 },
+      uGain: { value: 2.3 },
+      uExposure: { value: 1.6 },
+      uRefl: { value: 1.0 },
+      uAlpha: { value: 1.0 },
+      uSpecPow: { value: 11 },
+      uSpecGain: { value: 1.5 },
+      uSpec1Dir: { value: new THREE.Vector3(-1.6, 2.1, 0.61) },
+      uSpec2Pow: { value: 17 },
+      uSpec2Gain: { value: 1.05 },
+      uSpec2Dir: { value: new THREE.Vector3(2.12, -2.5, 0.62) },
+    },
+    vertexShader: /* glsl */`
+      attribute vec4 aPos;
+      attribute float aPop;
+      attribute float aSquash;
+      attribute float aDeform;
+      uniform float uTime;
+      uniform float uWob;
+      varying vec2 vUv;
+      varying vec2 vScreenUv;
+      varying float vR;
+      varying float vPop;
+
+      void main() {
+        vUv = uv;
+        vR = aPos.w;
+        vPop = aPop;
+
+        vec2 p = uv * 2.0 - 1.0;
+        // живое дрожание плёнки: бегущие волны по углу силуэта
+        float ang = atan(p.y, p.x);
+        float ripple = sin(ang * 3.0 + uTime * 2.1) * 0.6
+                     + sin(ang * 5.0 - uTime * 3.3 + 1.3) * 0.4;
+        float wScale = 1.0 + ripple * 0.05 * uWob;
+
+        // при лопании шар раздувается; при столкновении пружинит (squash)
+        vec2 squash = vec2(1.0 - aSquash * 0.35, 1.0 + aSquash * 0.35);
+        vec2 local = position.xy * 2.0 * aPos.w * (1.0 + aPop * 0.55) * wScale * squash;
+
+        // волна от касания курсором: бегущая рябь по плёнке,
+        // амплитуда колеблется и плавно затухает (~2 с)
+        if (aDeform != 0.0) {
+          float dang = atan(p.y, p.x);
+          float ripple = sin(dang * 5.0 + uTime * 11.0) * 0.6
+                       + sin(dang * 9.0 - uTime * 15.0) * 0.4;
+          vec2 dirL = local / max(length(local), 0.001);
+          local += dirL * ripple * aDeform * aPos.w * 0.1;
+        }
+
+        vec2 pos = aPos.xy + local;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 0.0, 1.0);
+        vScreenUv = gl_Position.xy / gl_Position.w * 0.5 + 0.5;
+      }
+    `,
+    fragmentShader: /* glsl */`
+      precision highp float;
+      uniform sampler2D uEnv;
+      uniform sampler2D uBg;
+      uniform vec2 uRes;
+      uniform float uRefrGain;
+      uniform float uRefrCurve;
+      uniform float uD;
+      uniform float uBase;
+      uniform float uFresAmt;
+      uniform float uFresPow;
+      uniform float uFresSharp;
+      uniform float uGain;
+      uniform float uExposure;
+      uniform float uRefl;
+      uniform float uAlpha;
+      uniform float uSpecPow;
+      uniform float uSpecGain;
+      uniform vec3 uSpec1Dir;
+      uniform float uSpec2Pow;
+      uniform float uSpec2Gain;
+      uniform vec3 uSpec2Dir;
+      uniform float uTime;
+      varying vec2 vUv;
+      varying vec2 vScreenUv;
+      varying float vR;
+      varying float vPop;
+
+      const float PI = 3.14159265;
+
+      // честный трасс луча через сферу (вход → задняя стенка → выход),
+      // возвращает смещение точки фона в пикселях; усиливается к краям
+      vec2 lensOffset(vec2 sp, float R, float eta, float D) {
+        vec3 s1 = vec3(sp, sqrt(max(R * R - dot(sp, sp), 1e-5)));
+        vec3 n1 = s1 / R;
+        vec3 d1 = refract(vec3(0.0, 0.0, -1.0), n1, eta);
+        float t2 = -2.0 * dot(s1, d1);
+        vec3 s2 = s1 + t2 * d1;
+        vec3 n2 = s2 / R;
+        vec3 d2 = refract(d1, -n2, 1.0 / eta);
+        if (dot(d2, d2) < 0.5) d2 = reflect(d1, -n2);
+        float u = (-D - s2.z) / min(d2.z, -1e-4);
+        vec3 hit = s2 + u * d2;
+        return hit.xy - sp;
+      }
+
+      void main() {
+        vec2 p = vUv * 2.0 - 1.0;
+        float r2 = dot(p, p);
+        if (r2 > 1.0) discard;
+
+        float nz = sqrt(1.0 - r2);
+        vec3 n = vec3(p.x, p.y, nz);
+        float R = vR;
+
+        // --- преломление фона сквозь шар (liquid glass) ---
+        float D = R * uD;
+        vec2 sp = p * R;
+        vec2 oR = lensOffset(sp, R, 1.0 / 1.30, D);
+        vec2 oG = lensOffset(sp, R, 1.0 / 1.33, D);
+        vec2 oB = lensOffset(sp, R, 1.0 / 1.36, D);
+        // кривая усиления: центр почти без искажения, к краю — сильное
+        float wRefr = pow(r2, uRefrCurve) * uRefrGain;
+        oR *= wRefr; oG *= wRefr; oB *= wRefr;
+        vec3 bg;
+        bg.r = texture2D(uBg, vScreenUv + oR / uRes).r;
+        bg.g = texture2D(uBg, vScreenUv + oG / uRes).g;
+        bg.b = texture2D(uBg, vScreenUv + oB / uRes).b;
+
+        // --- отражение HDRI ---
+        vec3 Rf = reflect(vec3(0.0, 0.0, -1.0), n);
+        vec2 uv = vec2(atan(Rf.z, Rf.x) / (2.0 * PI) + 0.5,
+                       acos(clamp(Rf.y, -1.0, 1.0)) / PI);
+        vec3 env = texture2D(uEnv, uv).rgb;
+        env = env * uExposure;
+        env = env / (env + vec3(0.55));
+        env = pow(env, vec3(1.0 / 2.2));
+
+        // френель (подобранные параметры): центр прозрачный, край глянцевый;
+        // uFresPow задаёт, где проходит граница между ними,
+        // uFresSharp — насколько она резкая (0 = мягкий переход как раньше)
+        float tF = 1.0 - nz;
+        float xF = pow(tF, uFresPow);
+        float wF = mix(0.5, 0.005, uFresSharp);
+        float fres = clamp((xF - 0.5 + wF) / (2.0 * wF), 0.0, 1.0);
+        float f = uBase + uFresAmt * fres;
+
+        // радужные переливы тонкой плёнки: сильнее к краю, медленно «плывут»
+        vec3 lambda = vec3(610.0, 540.0, 470.0);
+        float film = 2.4 + 0.8 * sin(uTime * 0.5 + vR * 0.02);
+        vec3 phase = 4.0 * PI * film * 420.0 * nz / lambda;
+        vec3 rainbow = 0.5 + 0.5 * cos(phase);
+
+        // два блика от источников света: основной слева сверху, второй — в противоположной
+        float spec = pow(max(dot(Rf, normalize(uSpec1Dir)), 0.0), uSpecPow) * uSpecGain;
+        float spec2 = pow(max(dot(Rf, normalize(uSpec2Dir)), 0.0), uSpec2Pow) * uSpec2Gain;
+
+        // внутри диска шар полностью заменяет фон преломлённым изображением,
+        // иначе полупрозрачность даёт «двоение» букв
+        vec3 col = mix(bg, env * uGain, f * uRefl);
+        col += rainbow * (0.05 + fres * fres * 0.55) * 0.7;
+        col += vec3(spec + spec2);
+        float alpha = (1.0 - smoothstep(0.96, 1.0, sqrt(r2))) * (1.0 - vPop) * uAlpha;
+
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+  });
+
+  const bubbles = new THREE.Mesh(geo, bubbleMat);
+  bubbles.frustumCulled = false;
+  scene.add(bubbles);
+
+
+
+
+
+  // ---- Капли-частицы при лопании ----
+  const DROPS = 360;
+  const dropGeo = new THREE.InstancedBufferGeometry();
+  dropGeo.index = base.index;
+  dropGeo.attributes.position = base.attributes.position;
+  dropGeo.attributes.uv = base.attributes.uv;
+  const aDrop = new Float32Array(DROPS * 4);   // x, y, размер, прозрачность
+  dropGeo.setAttribute('aDrop', new THREE.InstancedBufferAttribute(aDrop, 4));
+
+  const dropMat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    uniforms: { uBg: { value: bgTexture } },
+    vertexShader: /* glsl */`
+      attribute vec4 aDrop;
+      varying vec2 vUv;
+      varying vec2 vScreenUv;
+      varying float vAlpha;
+
+      void main() {
+        vUv = uv;
+        vAlpha = aDrop.w;
+        vec2 pos = aDrop.xy + position.xy * 2.0 * aDrop.z;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 0.0, 1.0);
+        vScreenUv = gl_Position.xy / gl_Position.w * 0.5 + 0.5;
+      }
+    `,
+    fragmentShader: /* glsl */`
+      precision highp float;
+      uniform sampler2D uBg;
+      varying vec2 vUv;
+      varying vec2 vScreenUv;
+      varying float vAlpha;
+
+      void main() {
+        vec2 p = vUv * 2.0 - 1.0;
+        float r = length(p);
+        if (r > 1.0) discard;
+        float body = 1.0 - smoothstep(0.72, 1.0, r);
+        // стеклянная бусина: слегка подсвеченный фон + блик сверху слева
+        vec3 col = texture2D(uBg, vScreenUv).rgb * 1.15;
+        float spec = pow(max(0.0, 1.0 - length(p - vec2(-0.32, 0.38))), 2.2);
+        col += vec3(1.0) * spec * 0.85;
+        gl_FragColor = vec4(col, body * vAlpha);
+      }
+    `,
+  });
+  const dropsMesh = new THREE.Mesh(dropGeo, dropMat);
+  dropsMesh.frustumCulled = false;
+  scene.add(dropsMesh);
+  bgBound = true;
+  drawBackground();
+
+  const drops = Array.from({ length: DROPS }, () => ({
+    x: 0, y: 0, vx: 0, vy: 0, life: 1, size: 8,
+  }));
+  let dropsActive = false;
+
+  function spawnDrops(x, y) {
+    for (const d of drops) {
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 3300 + Math.random() * 3900;
+      d.x = x; d.y = y;
+      d.vx = Math.cos(ang) * spd;
+      d.vy = Math.sin(ang) * spd * 0.9 + 150;   // лёгкий унос вверх
+      d.life = 0;
+      d.size = 3.5 + Math.random() * 5;
+    }
+    dropsActive = true;
+  }
+
+  function stepDrops(dt) {
+    if (!dropsActive) return;
+    let anyAlive = false;
+    drops.forEach((d, i) => {
+      if (d.life < 0.55) {
+        d.life += dt;
+        d.vy -= 1400 * dt;                       // гравитация: сначала вылет, потом падение
+        d.vx *= Math.max(0, 1 - 0.6 * dt);       // слабое сопротивление — летят дальше
+        d.vy *= Math.max(0, 1 - 0.2 * dt);
+        d.x += d.vx * dt;
+        d.y += d.vy * dt;
+        const k = d.life / 0.55;
+        aDrop[i * 4 + 0] = d.x;
+        aDrop[i * 4 + 1] = d.y;
+        aDrop[i * 4 + 2] = d.size * (1 - k * 0.45);
+        aDrop[i * 4 + 3] = 1 - k * k;            // плавное растворение
+        anyAlive = true;
+      } else {
+        aDrop[i * 4 + 3] = 0;
+      }
+    });
+    dropGeo.attributes.aDrop.needsUpdate = true;
+    if (!anyAlive) dropsActive = false;
+  }
+
+  layout();
+
+  // ---- Звук лопания: семь вариантов высоты (от −3 до +3 полутонов) ----
+  let audioCtx = null;
+  let popBuffer = null;
+  async function loadSounds() {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const res = await fetch('sounds/pop_0.wav');
+    popBuffer = await audioCtx.decodeAudioData(await res.arrayBuffer());
+  }
+  if (window.__pl) window.__pl.target = 0.85;
+  await loadSounds();
+  if (window.__pl) window.__pl.target = 0.95;
+
+  // чем больше шар, тем ниже тон; плюс случайное отклонение ±1 полутон
+  const refR = () => 0.175 * Math.min(W(), H());
+  function playPop(r) {
+    try {
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      if (!popBuffer) return;
+      const sizePitch = Math.min(1.8, Math.max(0.6, refR() / r));
+      const randSemitone = (Math.random() * 2 - 1) / 12;   // ±1 полутон
+      const src = audioCtx.createBufferSource();
+      const g = audioCtx.createGain();
+      g.gain.value = 0.9;
+      src.buffer = popBuffer;
+      src.playbackRate.value = sizePitch * Math.pow(2, randSemitone);
+      src.connect(g).connect(audioCtx.destination);
+      src.start(audioCtx.currentTime);
+    } catch (err) {
+      console.warn('Звук недоступен:', err);
+    }
+  }
+
+  // ---- Лопание по клику ----
+  canvas.addEventListener('pointerdown', (e) => {
+    const mx = e.clientX, my = H() - e.clientY;
+    for (const b of bodies) {
+      if (b.popT >= 0) continue;
+      if (Math.hypot(mx - b.x, my - b.y) <= b.r) {
+        b.popT = 0;
+        playPop(b.r);
+        spawnDrops(b.x, b.y);
+        break;
+      }
+    }
+  });
+
+  // ---- Поток воздуха от курсора: скорость и направление движения ----
+  const mouse = { x: -9999, y: -9999, vx: 0, vy: 0, speed: 0, t: 0 };
+  window.addEventListener('pointermove', (e) => {
+    const now = performance.now();
+    const y = H() - e.clientY;
+    if (mouse.t) {
+      const dt = Math.max((now - mouse.t) / 1000, 0.008);
+      // сглаживание, чтобы скорость не скачула от шума событий
+      mouse.vx = mouse.vx * 0.6 + ((e.clientX - mouse.x) / dt) * 0.4;
+      mouse.vy = mouse.vy * 0.6 + ((y - mouse.y) / dt) * 0.4;
+    }
+    mouse.x = e.clientX; mouse.y = y; mouse.t = now;
+  });
+
+  function stepPhysics(dt, time) {
+    const w = W(), h = H();
+
+    // скорость курсора угасает, пока он не двигается
+    mouse.vx *= Math.max(0, 1 - 7 * dt);
+    mouse.vy *= Math.max(0, 1 - 7 * dt);
+    mouse.speed = Math.hypot(mouse.vx, mouse.vy);
+
+    // планировщик выпуска: улетевшие/лопнувшие ждут в очереди (bornAt = Infinity),
+    // а на экран выходят по одному с паузой — поток ровный, без пачек;
+    // в нижней зоне (только что вышедшие) держим не больше двух, чтобы не кучковались
+    let waitingCount = 0, firstWaiting = null;
+    for (const b of bodies) {
+      if (b.bornAt === Infinity) { waitingCount++; if (!firstWaiting) firstWaiting = b; }
+    }
+    if (firstWaiting && time >= nextReleaseAt) {
+      let onScreen = 0, nearBottom = 0;
+      for (const b of bodies) {
+        if (b.bornAt === Infinity || b.popT >= 0) continue;
+        if (b.y + b.r > 0 && b.y - b.r < h + 40) onScreen++;
+        if (b.y < 220) nearBottom++;
+      }
+      if (onScreen < COUNT && nearBottom < 2) {
+        // следующий пузырь вылетает на другой половине экрана, чем предыдущий
+        const half = 1 - lastSpawnHalf;
+        spawnBody(firstWaiting, false, half);
+        lastSpawnHalf = half;
+        firstWaiting.bornAt = time + 0.3;
+        nextReleaseAt = time + (1.0 + Math.random() * 0.8) / Math.min(waitingCount, 2);
+      }
+    }
+
+    for (const b of bodies) {
+      if (time < b.bornAt) continue;         // ещё не выпущен — стоит за экраном
+      if (b.popT >= 0) {
+        // лопается; затем встаёт в очередь, планировщик выпустит новый
+        b.popT += dt;
+        if (b.popT >= 0.28) { b.popT = -1; b.bornAt = Infinity; b.y = -9999; }
+      } else {
+        // всплытие с покачиванием; скорость подъёма восстанавливается,
+        // чтобы столкновения толкали, но не утаскивали пузырь вниз
+        b.vy += (b.rise - b.vy) * Math.min(1, 1.2 * dt);
+        b.y += b.vy * dt;
+        b.x += (Math.sin(time * 0.5 + b.phase) * 30 + b.vx) * dt;
+        b.vx *= Math.max(0, 1 - 2 * dt);
+        // поток воздуха от быстрого курсора: толчок по направлению движения,
+        // сила падает с расстоянием (квадрат), чем быстрее курсор — тем сильнее;
+        // медленное движение курсора не влияет (порог скорости)
+        if (mouse.speed > 800) {
+          const dx = b.x - mouse.x, dy = b.y - mouse.y;
+          const d = Math.hypot(dx, dy);
+          const zone = b.r * 2 + 160;
+          if (d < zone) {
+            const f = Math.pow(1 - d / zone, 2) * Math.min(mouse.speed, 2400) * 3.2 * dt;
+            b.vx += (mouse.vx / mouse.speed) * f;
+            b.vy += (mouse.vy / mouse.speed) * f * 0.5;
+            // касание: импульс запускает волну деформации (см. aDeform в шейдере)
+            if (d < b.r * 1.3) {
+              b.dsv -= Math.min(mouse.speed / 150, 10) * (1 - d / (b.r * 1.3));
+            }
+          }
+        }
+        // стены
+        if (b.x - b.r < 0)     { b.x = b.r;     b.vx = Math.abs(b.vx) * 0.7; }
+        if (b.x + b.r > w)     { b.x = w - b.r; b.vx = -Math.abs(b.vx) * 0.7; }
+        // ушёл наверх — встаёт в очередь, планировщик выпустит новый снизу
+        if (b.y - b.r > h + 40) b.bornAt = Infinity;
+        if (b.y + b.r < -120) { b.y = -b.r; b.vy = b.rise; }
+      }
+      // пружина формы: затухающее колебание после удара
+      b.sv += (-50 * b.s - 6 * b.sv) * dt;
+      b.s += b.sv * dt;
+      b.s = Math.max(-1.2, Math.min(1.2, b.s));
+      // волна деформации: мягкое затухание ~2 с, чтобы рябь прошла и погасла
+      b.dsv += (-40 * b.ds - 4 * b.dsv) * dt;
+      b.ds += b.dsv * dt;
+      b.ds = Math.max(-1.5, Math.min(1.5, b.ds));
+    }
+
+    // столкновения: разведение с зазором + импульс с гарантированным отлётом
+    for (let pass = 0; pass < 2; pass++)
+    for (let i = 0; i < bodies.length; i++) {
+      const a = bodies[i];
+      if (a.popT >= 0 || time < a.bornAt) continue;
+      for (let j = i + 1; j < bodies.length; j++) {
+        const c = bodies[j];
+        if (c.popT >= 0 || time < c.bornAt) continue;
+        const dx = c.x - a.x, dy = c.y - a.y;
+        const dist = Math.hypot(dx, dy) || 0.0001;
+        const minDist = (a.r + c.r) * 1.0;
+        const overlap = minDist - dist;
+        if (overlap <= 0) continue;
+        const nx = dx / dist, ny = dy / dist;
+        // зазор 3px и лимит 1.5px за кадр: разъезжаются плавно, без дрожи
+        const push = Math.min(Math.max(0, overlap - 3) * 0.5 * 0.5, 1.5);
+        a.x -= nx * push; a.y -= ny * push;
+        c.x += nx * push; c.y += ny * push;
+        if (pass !== 0) continue;
+        const ma = a.r * a.r, mc = c.r * c.r;
+        const rvn = (a.vx - c.vx) * nx + (a.vy - c.vy) * ny;
+        // удар: при касании пузыри гарантированно разлетаются, если ещё не летят
+        // друг от друга быстрее целевой скорости; кулдаун, чтобы не пинало каждый кадр
+        const TARGET = 140;
+        if (pass === 0 && overlap > 2 && rvn > -TARGET
+            && time - a.hitT > 0.5 && time - c.hitT > 0.5) {
+          const jimp = (TARGET - rvn) / (1 / ma + 1 / mc);
+          a.vx -= jimp / ma * nx; a.vy -= jimp / ma * ny;
+          c.vx += jimp / mc * nx; c.vy += jimp / mc * ny;
+          const hit = Math.min((TARGET - rvn) * 0.02, 1.2);
+          a.sv -= hit; c.sv -= hit;
+          a.hitT = c.hitT = time;
+        }
+      }
+    }
+
+    // личное пространство: слабое отталкивание на расстоянии выравнивает плотность
+    for (let i = 0; i < bodies.length; i++) {
+      const a = bodies[i];
+      if (a.popT >= 0 || time < a.bornAt) continue;
+      for (let j = i + 1; j < bodies.length; j++) {
+        const c = bodies[j];
+        if (c.popT >= 0 || time < c.bornAt) continue;
+        const dx = c.x - a.x, dy = c.y - a.y;
+        const dist = Math.hypot(dx, dy) || 0.0001;
+        const zone = (a.r + c.r) * 1.6;
+        if (dist >= zone) continue;
+        const nx = dx / dist, ny = dy / dist;
+        const f = 55 * (1 - dist / zone) * dt;   // до ~55 px/s на краю зоны
+        a.vx -= nx * f; c.vx += nx * f;
+        a.vy -= ny * f * 0.4; c.vy += ny * f * 0.4;
+      }
+    }
+
+    // записать в атрибуты
+    bodies.forEach((b, i) => {
+      const unborn = time < b.bornAt;
+      aPos[i * 4 + 0] = b.x;
+      aPos[i * 4 + 1] = b.y;
+      aPos[i * 4 + 2] = 0;
+      aPos[i * 4 + 3] = unborn ? 0 : b.r;
+      aPop[i] = b.popT >= 0
+        ? 1 - Math.pow(1 - Math.min(b.popT / 0.28, 1), 3)
+        : 0;
+      aSquash[i] = unborn ? 0 : b.s;
+      aDeform[i] = unborn ? 0 : b.ds;
+    });
+    geo.attributes.aPos.needsUpdate = true;
+    geo.attributes.aPop.needsUpdate = true;
+    geo.attributes.aSquash.needsUpdate = true;
+    geo.attributes.aDeform.needsUpdate = true;
+  }
+
+  // При ресайзе в событии только галочка. Пока окно тянут — размеры обновляются в кадре rAF,
+  // а фон просто растягивается (ничего не перерисовывается). Чистая новая текстура фона —
+  // один раз, после того как размер перестал меняться (пауза 120 мс).
+  let resizePending = false, bgFinal = false, resizeTimer = null;
+  window.addEventListener('resize', () => {
+    resizePending = true;
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => { bgFinal = true; }, 120);
+  });
+
+  // 3D стартует сразу — пузыри всплывают снизу, пока полоска-прелоадер ещё на экране
+  let last = performance.now();
+  renderer.setAnimationLoop((t) => {
+    const dt = Math.min((t - last) / 1000, 0.05);
+    last = t;
+    if (resizePending) {
+      resizePending = false;
+      layout();
+      bubbleMat.uniforms.uRes.value.set(W(), H());
+    }
+    if (bgFinal) {
+      bgFinal = false;
+      drawBackground();
+    }
+    bubbleMat.uniforms.uTime.value = t / 1000;
+    stepPhysics(dt, t / 1000);
+    stepDrops(dt);
+    renderer.render(scene, camera);
+    if (window.__pl && !window.__pl.done) window.__pl.done = true;
+  });
+}
+
+init().catch((err) => {
+  console.error('WebGL не запустился, остаётся фоновая надпись:', err);
+  canvas.remove();
+});
+</script>
+</body>
+</html>
