@@ -136,7 +136,7 @@ async function init() {
   const wordCfg = { size: 1.06, spacing: -0.05 };
 
   // ---- Настройки мелкого текста под надписью ----
-  const textCfg = { fontSize: 16, spacing: -0.02, lineHeight: 1.4, x: 237, widthFrac: 0.34, gap: -5 };
+  const textCfg = { fontSize: 16, spacing: -0.02, lineHeight: 1.4, x: 237, widthPx: 490, gap: -5 };
 
   // ---- Настройки полоски: по горизонтали привязана к букве «Е» ----
   const barCfg = { thickness: 5, offsetY: -68, alpha: 0.5 };
@@ -145,12 +145,22 @@ async function init() {
     ctx.fillStyle = PAPER;
     ctx.fillRect(0, 0, w, h);
 
+    const portrait = h > w;
     const letters = [...'АНТИСТРЕСС'];
     ctx.font = '800 100px "Sofia Sans Extra Condensed"';
     const widths = letters.map((ch) => ctx.measureText(ch).width);
     const sp100 = wordCfg.spacing * 100;                     // пробел при 100px, em
     const w100 = widths.reduce((a, b) => a + b, 0) + sp100 * (letters.length - 1);
-    const size = (wordCfg.size * w * 100) / w100;
+    // альбомный: длина строки от ширины окна; вертикальный — от высоты окна (обрезка сверху и снизу)
+    const size = (wordCfg.size * (portrait ? h : w) * 100) / w100;
+
+    ctx.save();
+    if (portrait) {
+      ctx.translate(w / 2, h / 2);
+      ctx.rotate(-Math.PI / 2);   // против часовой стрелки: слово читается снизу вверх
+    } else {
+      ctx.translate(w / 2, h / 2);
+    }
 
     ctx.font = `800 ${size}px "Sofia Sans Extra Condensed"`;
     ctx.fillStyle = INK;
@@ -158,8 +168,8 @@ async function init() {
     ctx.textBaseline = 'middle';
 
     const total = (w100 * size) / 100;
-    let x = (w - total) / 2;
-    const cy = h / 2, sp = (sp100 * size) / 100;
+    let x = -total / 2;
+    const cy = 0, sp = (sp100 * size) / 100;
     let eX = 0, eW = 0;
     letters.forEach((ch, i) => {
       const lw = (widths[i] * size) / 100;
@@ -173,8 +183,15 @@ async function init() {
       }
       x += lw + sp;
     });
+    ctx.restore();
 
-    // мелкое описание под надписью, стиль как у метки в углу
+    if (portrait) {
+      // на вертикальных экранах мелкий текст и полоску не показываем
+      if (ctx === fbCtx) window.__barRect = null;
+      return;
+    }
+
+    // мелкое описание под надписью: ширина блока фиксированная в px, как на ноутбуке
     ctx.font = `${textCfg.fontSize}px -apple-system, "Segoe UI", Roboto, sans-serif`;
     ctx.fillStyle = '#8a7a66';
     ctx.textAlign = 'left';
@@ -182,9 +199,8 @@ async function init() {
     // неразрывные пробелы после коротких предлогов и союзов по правилам типографики
     const nb = (s) => s.replace(/(^|[\s\u00A0])(в|и|к|с|о|у|а|на|не|по|за|из|до) /gi, '$1$2\u00A0');
     const desc = nb('Красивые реалистичные пузырьки с прозрачностью и освещением. Живут своей жизнью, взаимодействуют друг с другом и реагируют на движение курсора. Их можно лопать с классными звуками. Чем меньше пузырь, тем тоньше звук.');
-    const maxW = Math.min(w * textCfg.widthFrac, w - textCfg.x - 20);
+    const maxW = Math.min(textCfg.widthPx, w - textCfg.x - 20);
     const lh = textCfg.fontSize * textCfg.lineHeight;
-    // ширина строки с учётом межбуквенного интервала: по буквам
     const track = (t) => {
       let sum = 0;
       for (const ch of t) sum += ctx.measureText(ch).width;
@@ -212,8 +228,8 @@ async function init() {
 
     // полоска ровно по ширине и позиции буквы «Е»
     const barH = barCfg.thickness;
-    const barX0 = eX;
-    const barX1 = eX + eW;
+    const barX0 = w / 2 + eX;
+    const barX1 = barX0 + eW;
     if (eW > 0) {
       ctx.fillStyle = 'rgba(138, 122, 102, ' + barCfg.alpha + ')';
       const barY = ly - textCfg.fontSize * 0.35 - barH / 2 + barCfg.offsetY;
