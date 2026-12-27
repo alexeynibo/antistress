@@ -3,6 +3,7 @@
 ## Что это
 Интерактивный первый экран: 3D-пузыри на WebGL (three.js), надпись «АНТИСТРЕСС» (Sofia Sans Extra Condensed, 800, локальный TTF в `fonts/`).
 Всё автономно: библиотека в `vendor/` (`three.module.js`, `loaders/RGBELoader.js`), HDRI в `hdri/` (сжатый 512×256), звук `sounds/pop_0.wav`.
+GitHub: публичный репозиторий https://github.com/alexeynibo/antistress (ветка main, git инициализирован в этой папке).
 
 ## Утверждённые решения
 - Надпись: 106% ширины экрана, межбуквенное −0.05 em, рисуется по буквам (`paintBg` — общая функция для фона 3D и фона при загрузке).
